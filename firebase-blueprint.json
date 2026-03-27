@@ -1,0 +1,116 @@
+{
+  "entities": {
+    "Photo": {
+      "title": "Photo",
+      "description": "A photo posted to the mural by a user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "The UID of the user who posted the photo."
+        },
+        "url": {
+          "type": "string",
+          "description": "The base64 or storage URL of the photo."
+        },
+        "location": {
+          "type": "string",
+          "description": "The location of the user at the time of posting."
+        },
+        "timestamp": {
+          "type": "number",
+          "description": "The server timestamp when the photo was posted."
+        },
+        "likes": {
+          "type": "number",
+          "description": "Number of likes for the photo."
+        },
+        "music": {
+          "type": "object",
+          "description": "Information about the music track associated with the photo.",
+          "properties": {
+            "title": { "type": "string" },
+            "artist": { "type": "string" },
+            "previewUrl": { "type": "string" },
+            "artworkUrl": { "type": "string" }
+          }
+        },
+        "effect": {
+          "type": "string",
+          "description": "The CSS filter effect applied to the photo (e.g., 'grayscale', 'sepia')."
+        },
+        "description": {
+          "type": "string",
+          "description": "A short caption or description for the photo."
+        }
+      },
+      "required": ["userId", "url", "location", "timestamp"]
+    },
+    "Comment": {
+      "title": "Comment",
+      "description": "A comment on a photo.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "The UID of the user who commented."
+        },
+        "userName": {
+          "type": "string",
+          "description": "Display name of the commenter."
+        },
+        "text": {
+          "type": "string",
+          "description": "The comment text."
+        },
+        "timestamp": {
+          "type": "number",
+          "description": "The server timestamp when the comment was posted."
+        }
+      },
+      "required": ["userId", "userName", "text", "timestamp"]
+    },
+    "User": {
+      "title": "User",
+      "description": "User profile information.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "The unique ID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "The display name of the user."
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "The profile picture URL."
+        },
+        "bio": {
+          "type": "string",
+          "description": "A short biography of the user."
+        },
+        "location": {
+          "type": "string",
+          "description": "The user's home location."
+        },
+        "lastSeen": {
+          "type": "number",
+          "description": "The last time the user was online."
+        }
+      },
+      "required": ["uid"]
+    }
+  },
+  "firestore": {
+    "photos": {
+      "schema": "Photo",
+      "description": "Collection of photos shared on the mural."
+    },
+    "users": {
+      "schema": "User",
+      "description": "Collection of user profiles."
+    }
+  }
+}

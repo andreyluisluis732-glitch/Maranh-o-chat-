@@ -1,0 +1,8 @@
+{
+  "name": "Monkey Chat Clone",
+  "description": "A random video and text chat application inspired by Monkey and Omegle.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}

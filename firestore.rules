@@ -1,0 +1,91 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: photos
+    // Document ID: auto-generated
+    // Fields:
+    //   - userId: string (required) - UID of the author
+    //   - url: string (required) - base64 image data
+    //   - location: string (required) - user's location
+    //   - timestamp: number (required) - post time
+    //   - likes: number (optional) - like count
+    //
+    // Collection: users
+    // Document ID: userId
+    // Fields:
+    //   - uid: string (required)
+    //   - displayName: string (optional)
+    //   - photoURL: string (optional)
+    //   - lastSeen: number (optional)
+    //
+    // ===============================================================
+
+    // Helper Functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidPhoto(data) {
+      return data.keys().hasAll(['userId', 'url', 'location', 'timestamp']) &&
+             data.userId is string && data.userId == request.auth.uid &&
+             data.url is string && data.url.size() < 1500000 && // ~1.5MB limit for base64
+             data.location is string && data.location.size() < 100 &&
+             data.timestamp is number &&
+             (!('music' in data) || (
+               data.music is map &&
+               data.music.title is string &&
+               data.music.artist is string &&
+               data.music.previewUrl is string
+             )) &&
+             (!('description' in data) || (
+               data.description is string && data.description.size() < 1000
+             ));
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid']) &&
+             data.uid == request.auth.uid &&
+             (!('displayName' in data) || (data.displayName is string && data.displayName.size() < 100)) &&
+             (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() < 1500000)) &&
+             (!('bio' in data) || (data.bio is string && data.bio.size() < 500)) &&
+             (!('location' in data) || (data.location is string && data.location.size() < 100));
+    }
+
+    function isValidComment(data) {
+      return data.keys().hasAll(['userId', 'userName', 'text', 'timestamp']) &&
+             data.userId == request.auth.uid &&
+             data.text is string && data.text.size() > 0 && data.text.size() < 500 &&
+             data.userName is string && data.userName.size() < 100 &&
+             data.timestamp is number;
+    }
+
+    match /photos/{photoId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && isValidPhoto(request.resource.data);
+      allow update: if isAuthenticated() && (
+        (isOwner(resource.data.userId) && isValidPhoto(request.resource.data)) ||
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes']))
+      );
+      allow delete: if isOwner(resource.data.userId);
+
+      match /comments/{commentId} {
+        allow read: if isAuthenticated();
+        allow create: if isAuthenticated() && isValidComment(request.resource.data);
+        allow delete: if isOwner(resource.data.userId); // Owner of comment can delete
+      }
+    }
+
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      allow write: if isOwner(userId) && isValidUser(request.resource.data);
+    }
+  }
+}
