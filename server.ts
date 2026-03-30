@@ -10,7 +10,11 @@ async function startServer() {
   const io = new Server(httpServer, {
     cors: {
       origin: "*",
+      methods: ["GET", "POST"],
+      credentials: true
     },
+    transports: ["websocket", "polling"],
+    allowEIO3: true // For compatibility if needed
   });
 
   const PORT = 3000;
@@ -42,9 +46,14 @@ async function startServer() {
   };
 
   io.on("connection", (socket) => {
-    console.log("User connected:", socket.id);
-    onlineUsers.set(socket.id, { id: socket.id, location: "Localizando..." });
-    broadcastUserList();
+    try {
+      console.log("User connected:", socket.id);
+      onlineUsers.set(socket.id, { id: socket.id, location: "Localizando..." });
+      broadcastUserList();
+
+      socket.on("error", (err) => {
+        console.error("Socket error for ID " + socket.id + ":", err);
+      });
 
     socket.on("join-queue", (location = "Global") => {
       console.log(`User ${socket.id} joining queue for location: ${location}`);
@@ -87,9 +96,34 @@ async function startServer() {
     });
 
     socket.on("next", () => {
+      console.log(`User ${socket.id} requested next`);
       handleDisconnect(socket.id);
-      // Automatically re-join queue if they clicked next
-      socket.emit("reset");
+      
+      // Automatically re-join queue with the same location
+      const user = onlineUsers.get(socket.id);
+      if (user) {
+        socket.emit("reset"); // Tell client to clear messages
+        
+        const location = user.location || "Global";
+        const queue = waitingUsersByLocation.get(location) || [];
+        
+        if (queue.length > 0) {
+          const partnerId = queue.shift()!;
+          waitingUsersByLocation.set(location, queue);
+          
+          pairs.set(socket.id, partnerId);
+          pairs.set(partnerId, socket.id);
+
+          io.to(socket.id).emit("paired", { partnerId, initiator: true });
+          io.to(partnerId).emit("paired", { partnerId: socket.id, initiator: false });
+          console.log(`Re-paired ${socket.id} with ${partnerId} in ${location}`);
+          broadcastUserList();
+        } else {
+          waitingUsersByLocation.set(location, [socket.id]);
+          socket.emit("waiting");
+          broadcastUserList();
+        }
+      }
     });
 
     const handleDisconnect = (id: string) => {
@@ -112,6 +146,9 @@ async function startServer() {
       broadcastUserList();
       handleDisconnect(socket.id);
     });
+    } catch (err) {
+      console.error("Error in connection handler:", err);
+    }
   });
 
   // Vite middleware for development

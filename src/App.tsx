@@ -29,7 +29,13 @@ import {
   Pause,
   Volume2,
   Sparkles,
-  Mic as MicIcon
+  Mic as MicIcon,
+  Settings,
+  Shield,
+  BarChart2,
+  Trash,
+  Mail,
+  Lock
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from './lib/utils';
@@ -38,7 +44,10 @@ import {
   signInWithPopup, 
   GoogleAuthProvider, 
   onAuthStateChanged, 
-  User as FirebaseUser 
+  User as FirebaseUser,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  updateProfile
 } from 'firebase/auth';
 import { 
   collection, 
@@ -75,7 +84,7 @@ export default function App() {
   const [isMuted, setIsMuted] = useState(false);
   const [isVideoOff, setIsVideoOff] = useState(false);
   const [showUserList, setShowUserList] = useState(false);
-  const [activeTab, setActiveTab] = useState<'video' | 'chat' | 'wall'>('video');
+  const [activeTab, setActiveTab] = useState<'video' | 'chat' | 'admin'>('video');
   const [isRecordingAudio, setIsRecordingAudio] = useState(false);
   const [audioRecorder, setAudioRecorder] = useState<MediaRecorder | null>(null);
   const [onlineUsers, setOnlineUsers] = useState<{ id: string, location: string, status: 'online' | 'waiting' | 'busy' }[]>([]);
@@ -104,7 +113,15 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [location, setLocation] = useState<string | null>(null);
   const [isLocating, setIsLocating] = useState(false);
+  const [showLoginModal, setShowLoginModal] = useState(false);
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginName, setLoginName] = useState('');
+  const [isSignUp, setIsSignUp] = useState(false);
+  const [authLoading, setAuthLoading] = useState(false);
   const [connStatus, setConnStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  const locationRef = useRef<string | null>(null);
+  const iceCandidateQueue = useRef<RTCIceCandidateInit[]>([]);
   const [viewProfileId, setViewProfileId] = useState<string | null>(null);
   const [isEditingProfile, setIsEditingProfile] = useState(false);
   const [profileData, setProfileData] = useState<any>(null);
@@ -129,7 +146,7 @@ export default function App() {
     setError(null);
     try {
       const position = await new Promise<GeolocationPosition>((resolve, reject) => {
-        navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 10000 });
+        navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 5000 });
       });
 
       const { latitude, longitude } = position.coords;
@@ -138,6 +155,7 @@ export default function App() {
       
       const state = data.address?.state || "Global";
       setLocation(state);
+      locationRef.current = state;
       
       if (state !== "Maranhão") {
         setMessages(prev => [...prev, { 
@@ -154,8 +172,9 @@ export default function App() {
       }
     } catch (err) {
       console.error('Location error:', err);
-      setError('Não foi possível detectar sua localização. Verifique as permissões de GPS.');
+      // Don't set error state here, just fallback to Global
       setLocation("Global");
+      locationRef.current = "Global";
     } finally {
       setIsLocating(false);
     }
@@ -174,7 +193,9 @@ export default function App() {
   }, [remoteStream]);
 
   useEffect(() => {
-    const newSocket = io();
+    const newSocket = io({
+      transports: ['websocket', 'polling']
+    });
     setSocket(newSocket);
 
     setMessages([{ id: 'sys-init', text: 'Conectando ao servidor...', sender: 'system' }]);
@@ -196,7 +217,7 @@ export default function App() {
       partnerIdRef.current = partnerId;
       setIsPaired(true);
       setIsWaiting(false);
-      const locText = location === "Maranhão" ? "do Maranhão" : "";
+      const locText = locationRef.current === "Maranhão" ? "do Maranhão" : "";
       setMessages(prev => [...prev, { 
         id: Date.now().toString(), 
         text: `Você está conversando com um estranho ${locText}!`, 
@@ -211,7 +232,7 @@ export default function App() {
     newSocket.on('waiting', () => {
       setIsWaiting(true);
       setIsPaired(false);
-      const locText = location === "Maranhão" ? "do Maranhão" : "";
+      const locText = locationRef.current === "Maranhão" ? "do Maranhão" : "";
       setMessages(prev => [...prev, { 
         id: 'sys-waiting-' + Date.now(), 
         text: `Procurando alguém ${locText}...`, 
@@ -222,15 +243,37 @@ export default function App() {
     newSocket.on('signal', async ({ from, signal }) => {
       if (!peerConnection.current) createPeerConnection(newSocket, from);
       
-      if (signal.type === 'offer') {
-        await peerConnection.current?.setRemoteDescription(new RTCSessionDescription(signal));
-        const answer = await peerConnection.current?.createAnswer();
-        await peerConnection.current?.setLocalDescription(answer);
-        newSocket.emit('signal', { to: from, signal: answer });
-      } else if (signal.type === 'answer') {
-        await peerConnection.current?.setRemoteDescription(new RTCSessionDescription(signal));
-      } else if (signal.candidate) {
-        await peerConnection.current?.addIceCandidate(new RTCIceCandidate(signal.candidate));
+      const pc = peerConnection.current!;
+      
+      try {
+        if (signal.type === 'offer') {
+          await pc.setRemoteDescription(new RTCSessionDescription(signal));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          newSocket.emit('signal', { to: from, signal: answer });
+          
+          // Process queued candidates
+          while (iceCandidateQueue.current.length > 0) {
+            const candidate = iceCandidateQueue.current.shift()!;
+            await pc.addIceCandidate(new RTCIceCandidate(candidate));
+          }
+        } else if (signal.type === 'answer') {
+          await pc.setRemoteDescription(new RTCSessionDescription(signal));
+          
+          // Process queued candidates
+          while (iceCandidateQueue.current.length > 0) {
+            const candidate = iceCandidateQueue.current.shift()!;
+            await pc.addIceCandidate(new RTCIceCandidate(candidate));
+          }
+        } else if (signal.candidate) {
+          if (pc.remoteDescription) {
+            await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+          } else {
+            iceCandidateQueue.current.push(signal.candidate);
+          }
+        }
+      } catch (err) {
+        console.error('Signaling error:', err);
       }
     });
 
@@ -247,24 +290,30 @@ export default function App() {
       setOnlineUsers(users);
     });
 
+    newSocket.on('reset', () => {
+      setMessages([]);
+      setIsPaired(false);
+      setRemoteStream(null);
+      cleanupPeer();
+    });
+
     newSocket.on('partner-disconnected', () => {
       cleanupPeer();
       setIsPaired(false);
       setMessages(prev => [...prev, { id: Date.now().toString(), text: 'O parceiro desconectou.', sender: 'system' }]);
-      newSocket.emit('join-queue', location || "Maranhão");
+      newSocket.emit('join-queue', locationRef.current || "Maranhão");
     });
 
     newSocket.on('reset', () => {
       cleanupPeer();
       setIsPaired(false);
-      newSocket.emit('join-queue', location || "Maranhão");
+      newSocket.emit('join-queue', locationRef.current || "Maranhão");
     });
 
     return () => {
       newSocket.disconnect();
-      localStream?.getTracks().forEach(track => track.stop());
     };
-  }, [location]);
+  }, []);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -363,8 +412,9 @@ export default function App() {
 
     pc.ontrack = (event) => {
       console.log('Received remote track');
-      if (remoteVideoRef.current) remoteVideoRef.current.srcObject = event.streams[0];
-      setRemoteStream(event.streams[0]);
+      const stream = event.streams[0] || new MediaStream([event.track]);
+      if (remoteVideoRef.current) remoteVideoRef.current.srcObject = stream;
+      setRemoteStream(stream);
     };
 
     if (localStream) {
@@ -386,6 +436,7 @@ export default function App() {
       peerConnection.current.close();
       peerConnection.current = null;
     }
+    iceCandidateQueue.current = [];
     setRemoteStream(null);
     if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
   };
@@ -440,18 +491,21 @@ export default function App() {
   };
 
   const handleStart = async () => {
+    // Start media concurrently with location detection
+    const mediaPromise = localStream ? Promise.resolve(localStream) : startMedia();
+    
     if (!location) {
-      await detectLocation();
+      // Don't await here to avoid blocking the camera if location hangs
+      detectLocation();
     }
     
-    let stream = localStream;
-    if (!stream) {
-      stream = await startMedia();
-    }
+    const stream = await mediaPromise;
     
     if (stream && socket) {
-      socket.emit('join-queue', location || "Maranhão");
+      socket.emit('join-queue', locationRef.current || "Maranhão");
       setIsWaiting(true);
+    } else if (!stream) {
+      setError('Não foi possível acessar sua câmera. Verifique as permissões do navegador.');
     }
   };
 
@@ -497,11 +551,21 @@ export default function App() {
 
   const sendMessage = (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (inputText.trim() && socket && isPaired) {
-      socket.emit('message', { text: inputText, type: 'text' });
-      setMessages(prev => [...prev, { id: Date.now().toString(), text: inputText, type: 'text', sender: 'me' } as any]);
-      setInputText('');
+    if (!inputText.trim()) return;
+    
+    if (!socket || !isPaired) {
+      setMessages(prev => [...prev, { 
+        id: Date.now().toString(), 
+        text: "Você precisa estar conectado a alguém para enviar mensagens.", 
+        type: 'text', 
+        sender: 'system' 
+      } as any]);
+      return;
     }
+
+    socket.emit('message', { text: inputText, type: 'text' });
+    setMessages(prev => [...prev, { id: Date.now().toString(), text: inputText, type: 'text', sender: 'me' } as any]);
+    setInputText('');
   };
 
   const toggleMute = () => {
@@ -517,9 +581,58 @@ export default function App() {
     try {
       const provider = new GoogleAuthProvider();
       await signInWithPopup(auth, provider);
+      setShowLoginModal(false);
     } catch (err: any) {
       console.error("Login error:", err);
       setError("Erro ao fazer login com Google.");
+    }
+  };
+
+  const handleEmailLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loginEmail || !loginPassword) return;
+    setAuthLoading(true);
+    try {
+      await signInWithEmailAndPassword(auth, loginEmail, loginPassword);
+      setShowLoginModal(false);
+      setLoginEmail('');
+      setLoginPassword('');
+    } catch (err: any) {
+      console.error("Email login error:", err);
+      if (err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
+        setError("E-mail ou senha incorretos.");
+      } else {
+        setError("Erro ao fazer login. Verifique seus dados.");
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleEmailSignUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loginEmail || !loginPassword || !loginName) return;
+    setAuthLoading(true);
+    try {
+      const userCredential = await createUserWithEmailAndPassword(auth, loginEmail, loginPassword);
+      await updateProfile(userCredential.user, {
+        displayName: loginName
+      });
+      setShowLoginModal(false);
+      setLoginEmail('');
+      setLoginPassword('');
+      setLoginName('');
+    } catch (err: any) {
+      console.error("Email signup error:", err);
+      if (err.code === 'auth/email-already-in-use') {
+        setError("Este e-mail já está em uso.");
+      } else if (err.code === 'auth/weak-password') {
+        setError("A senha deve ter pelo menos 6 caracteres.");
+      } else {
+        setError("Erro ao criar conta. Tente novamente.");
+      }
+    } finally {
+      setAuthLoading(false);
     }
   };
 
@@ -794,9 +907,12 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0a0a0a] text-white font-sans selection:bg-orange-500 selection:text-white flex flex-col overflow-hidden">
+    <div className="h-screen bg-[#0a0a0a] text-white font-sans selection:bg-orange-500 selection:text-white flex flex-col overflow-hidden">
       {/* Header */}
-      <header className="h-16 border-b border-white/10 flex items-center justify-between px-6 bg-[#0a0a0a] z-50 relative">
+      <header className={cn(
+        "h-16 border-b border-white/10 flex items-center justify-between px-6 bg-[#0a0a0a] z-[60] relative transition-all duration-500",
+        isPaired && activeTab === 'video' && "h-0 border-none overflow-hidden opacity-0 pointer-events-none"
+      )}>
         <div className="flex items-center gap-6">
           <div className="flex items-center gap-2">
             <div className="w-8 h-8 bg-orange-500 rounded flex items-center justify-center shadow-lg shadow-orange-500/20">
@@ -846,16 +962,18 @@ export default function App() {
             <span className="text-[10px] font-bold uppercase tracking-widest hidden sm:inline">Chat</span>
           </button>
 
-          <button 
-            onClick={() => setActiveTab('wall')}
-            className={cn(
-              "flex items-center gap-2 px-4 py-2 rounded border transition-all active:scale-95",
-              activeTab === 'wall' ? "bg-orange-500 border-orange-500 text-white" : "bg-white/5 border-white/10 text-zinc-400 hover:bg-white/10"
-            )}
-          >
-            <Camera className="w-3.5 h-3.5" />
-            <span className="text-[10px] font-bold uppercase tracking-widest hidden sm:inline">Mural</span>
-          </button>
+          {currentUser?.email === 'andreyluisluis732@gmail.com' && (
+            <button 
+              onClick={() => setActiveTab('admin')}
+              className={cn(
+                "flex items-center gap-2 px-4 py-2 rounded border transition-all active:scale-95",
+                activeTab === 'admin' ? "bg-red-500 border-red-500 text-white" : "bg-white/5 border-white/10 text-zinc-400 hover:bg-white/10"
+              )}
+            >
+              <Settings className="w-3.5 h-3.5" />
+              <span className="text-[10px] font-bold uppercase tracking-widest hidden sm:inline">Admin</span>
+            </button>
+          )}
 
           <div className="w-px h-6 bg-white/10 mx-2" />
 
@@ -882,7 +1000,7 @@ export default function App() {
             </div>
           ) : (
             <button 
-              onClick={handleLogin}
+              onClick={() => setShowLoginModal(true)}
               className="ml-2 px-4 py-2 bg-orange-500 hover:bg-orange-600 rounded text-[10px] font-bold uppercase tracking-widest transition-all active:scale-95 shadow-lg shadow-orange-500/20"
             >
               Entrar
@@ -975,11 +1093,12 @@ export default function App() {
             
             {/* Video Section (Left/Main) */}
             <div className={cn(
-              "flex-1 flex flex-col items-center justify-center p-4 md:p-6 lg:p-8 transition-all duration-500",
-              activeTab === 'chat' ? "hidden lg:flex lg:w-1/2 xl:w-3/5" : "flex w-full"
+              "flex-1 flex flex-col items-center justify-center p-0 transition-all duration-500",
+              activeTab === 'chat' ? "hidden lg:flex lg:w-1/2 xl:w-2/5" : "flex w-full",
+              isPaired && activeTab === 'video' && "absolute inset-0 z-50"
             )}>
-              <div className="w-full max-w-5xl aspect-video min-h-[300px] md:min-h-[400px] lg:min-h-0 relative rounded-[2rem] md:rounded-[3rem] overflow-hidden bg-zinc-900 shadow-2xl border border-white/5 group/video">
-                {/* Partner Video */}
+              <div className="w-full h-full relative overflow-hidden bg-black group/video">
+                {/* Video Display */}
                 <div className="absolute inset-0 flex items-center justify-center">
                   {isPaired && remoteStream ? (
                     <video 
@@ -988,70 +1107,86 @@ export default function App() {
                       playsInline 
                       className="w-full h-full object-cover"
                     />
-                  ) : (
-                    <div className="w-full h-full flex flex-col items-center justify-center gap-4 md:gap-6 p-6 md:p-12 text-center bg-gradient-to-b from-zinc-900 to-black">
-                      {!localStream ? (
-                        <div className="flex flex-col items-center gap-4 md:gap-8">
-                          <div className="w-16 h-16 md:w-24 md:h-24 bg-orange-500/10 rounded-full flex items-center justify-center animate-pulse">
-                            <Video className="w-8 h-8 md:w-12 md:h-12 text-orange-500" />
-                          </div>
-                          <div className="space-y-2">
-                            <h2 className="text-2xl md:text-3xl font-black uppercase tracking-tighter italic">Maranhão Chat</h2>
-                            <p className="text-zinc-500 text-xs md:text-sm font-mono uppercase tracking-widest max-w-[280px] md:max-w-none">Ative sua câmera para começar a conhecer pessoas.</p>
-                          </div>
-                          <button 
-                            onClick={handleStart}
-                            disabled={isLocating}
-                            className="px-8 md:px-12 py-3 md:py-4 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 rounded-full text-xs md:text-sm font-black uppercase tracking-widest transition-all transform hover:scale-105 active:scale-95 shadow-2xl shadow-orange-500/40 flex items-center gap-3"
-                          >
-                            <Camera className="w-4 h-4 md:w-5 md:h-5" />
-                            {isLocating ? 'LOCALIZANDO...' : 'LIGAR CÂMERA E INICIAR'}
-                          </button>
-                        </div>
-                      ) : isWaiting ? (
-                        <div className="flex flex-col items-center gap-4 md:gap-6">
-                          <div className="relative">
-                            <div className="w-16 h-16 md:w-24 md:h-24 border-4 border-orange-500/20 border-t-orange-500 rounded-full animate-spin" />
-                            <Users className="absolute inset-0 m-auto w-8 h-8 md:w-10 md:h-10 text-orange-500 animate-pulse" />
-                          </div>
-                          <div className="space-y-1">
-                            <p className="text-xl md:text-2xl font-bold uppercase tracking-tighter italic">Procurando parceiro...</p>
-                            <p className="text-[9px] md:text-[10px] font-mono text-zinc-500 uppercase tracking-widest">Conectando você ao melhor do Maranhão</p>
-                          </div>
-                          <button 
-                            onClick={handleHangUp}
-                            className="mt-2 md:mt-4 px-6 md:px-8 py-2 md:py-3 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-full text-[10px] md:text-xs font-bold uppercase tracking-widest transition-all flex items-center gap-2 border border-white/5"
-                          >
-                            <X className="w-3 h-3 md:w-4 md:h-4" />
-                            Cancelar Busca
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="flex flex-col items-center gap-4 md:gap-8">
-                          <div className="w-16 h-16 md:w-24 md:h-24 bg-zinc-800 rounded-full flex items-center justify-center border border-white/10">
-                            <User className="w-8 h-8 md:w-12 md:h-12 text-zinc-600" />
-                          </div>
-                          <div className="space-y-2">
-                            <h2 className="text-2xl md:text-3xl font-black uppercase tracking-tighter italic">Câmera Pronta!</h2>
-                            <p className="text-zinc-500 text-xs md:text-sm font-mono uppercase tracking-widest">Você está pronto para iniciar uma nova conversa.</p>
-                          </div>
-                          <div className="flex flex-col sm:flex-row gap-3 md:gap-4">
-                            <button 
-                              onClick={handleStart}
-                              className="px-8 md:px-12 py-3 md:py-4 bg-orange-500 hover:bg-orange-600 rounded-full text-xs md:text-sm font-black uppercase tracking-widest transition-all transform hover:scale-105 active:scale-95 shadow-2xl shadow-orange-500/40 flex items-center gap-3"
-                            >
-                              <Play className="w-4 h-4 md:w-5 md:h-5 fill-current" />
-                              INICIAR CONVERSA
-                            </button>
-                            <button 
-                              onClick={stopCamera}
-                              className="px-6 md:px-8 py-3 md:py-4 bg-zinc-800 hover:bg-zinc-700 text-zinc-400 rounded-full text-xs md:text-sm font-bold uppercase tracking-widest transition-all"
-                            >
-                              DESLIGAR CÂMERA
-                            </button>
-                          </div>
+                  ) : localStream ? (
+                    <div className="w-full h-full relative">
+                      <video 
+                        ref={(el) => {
+                          if (el && localStream) el.srcObject = localStream;
+                        }}
+                        autoPlay 
+                        muted 
+                        playsInline 
+                        className={cn("w-full h-full object-cover", isVideoOff && "hidden")}
+                      />
+                      {isVideoOff && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-zinc-900">
+                          <VideoOff className="w-12 h-12 md:w-20 md:h-20 text-zinc-700" />
                         </div>
                       )}
+                      
+                      {/* Overlay when not paired */}
+                      <div className="absolute inset-0 bg-black/40 flex flex-col items-center justify-center gap-6 p-12 text-center">
+                        {isWaiting ? (
+                          <div className="flex flex-col items-center gap-6">
+                            <div className="relative">
+                              <div className="w-24 h-24 border-4 border-orange-500/20 border-t-orange-500 rounded-full animate-spin" />
+                              <Users className="absolute inset-0 m-auto w-10 h-10 text-orange-500 animate-pulse" />
+                            </div>
+                            <div className="space-y-1">
+                              <p className="text-2xl font-bold uppercase tracking-tighter italic text-white">Procurando parceiro...</p>
+                              <p className="text-[10px] font-mono text-zinc-300 uppercase tracking-widest">Conectando você ao melhor do Maranhão</p>
+                            </div>
+                            <button 
+                              onClick={handleHangUp}
+                              className="mt-4 px-8 py-3 bg-white/10 hover:bg-white/20 backdrop-blur-md text-white rounded-full text-xs font-bold uppercase tracking-widest transition-all flex items-center gap-2 border border-white/10"
+                            >
+                              <X className="w-4 h-4" />
+                              Cancelar Busca
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex flex-col items-center gap-8">
+                            <div className="space-y-2">
+                              <h2 className="text-3xl md:text-5xl font-black uppercase tracking-tighter italic text-white drop-shadow-2xl">Câmera Pronta!</h2>
+                              <p className="text-zinc-200 text-xs md:text-sm font-mono uppercase tracking-widest drop-shadow-md">Você está visível. Inicie para encontrar alguém.</p>
+                            </div>
+                            <div className="flex flex-col sm:flex-row gap-4">
+                              <button 
+                                onClick={handleStart}
+                                className="px-12 py-4 bg-orange-500 hover:bg-orange-600 rounded-full text-sm font-black uppercase tracking-widest transition-all transform hover:scale-105 active:scale-95 shadow-2xl shadow-orange-500/40 flex items-center gap-3"
+                              >
+                                <Play className="w-5 h-5 fill-current" />
+                                INICIAR AGORA
+                              </button>
+                              <button 
+                                onClick={stopCamera}
+                                className="px-8 py-4 bg-zinc-800/80 hover:bg-zinc-700/80 backdrop-blur-md text-zinc-300 rounded-full text-sm font-bold uppercase tracking-widest transition-all border border-white/5"
+                              >
+                                DESLIGAR
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="w-full h-full flex flex-col items-center justify-center gap-4 md:gap-6 p-6 md:p-12 text-center bg-gradient-to-b from-zinc-900 to-black">
+                      <div className="flex flex-col items-center gap-8">
+                        <div className="w-24 h-24 bg-orange-500/10 rounded-full flex items-center justify-center animate-pulse">
+                          <Video className="w-12 h-12 text-orange-500" />
+                        </div>
+                        <div className="space-y-2">
+                          <h2 className="text-3xl md:text-4xl font-black uppercase tracking-tighter italic">Maranhão Chat</h2>
+                          <p className="text-zinc-500 text-xs md:text-sm font-mono uppercase tracking-widest max-w-[300px]">Ative sua câmera para começar a conhecer pessoas.</p>
+                        </div>
+                        <button 
+                          onClick={handleStart}
+                          className="px-12 py-4 bg-orange-500 hover:bg-orange-600 rounded-full text-sm font-black uppercase tracking-widest transition-all transform hover:scale-105 active:scale-95 shadow-2xl shadow-orange-500/40 flex items-center gap-3"
+                        >
+                          <Camera className="w-5 h-5" />
+                          LIGAR CÂMERA
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1098,6 +1233,15 @@ export default function App() {
                     >
                       {isVideoOff ? <VideoOff className="w-4 h-4 md:w-5 md:h-5" /> : <Video className="w-4 h-4 md:w-5 md:h-5" />}
                     </button>
+                    {isPaired && activeTab === 'video' && (
+                      <button 
+                        onClick={() => setActiveTab('chat')}
+                        className="w-10 h-10 md:w-12 md:h-12 rounded-xl md:rounded-2xl flex items-center justify-center transition-all active:scale-90 shadow-xl bg-white/10 hover:bg-white/20 backdrop-blur-md text-white border border-white/10"
+                        title="Ver Chat"
+                      >
+                        <MessageSquare className="w-4 h-4 md:w-5 md:h-5" />
+                      </button>
+                    )}
                     <button 
                       onClick={handleNext}
                       className="px-4 md:px-8 h-10 md:h-12 bg-orange-500 hover:bg-orange-600 text-white rounded-xl md:rounded-2xl font-black uppercase tracking-widest transition-all active:scale-90 shadow-xl shadow-orange-500/20 flex items-center gap-2"
@@ -1135,7 +1279,8 @@ export default function App() {
             {/* Chat Section (Right/Sidebar) */}
             <div className={cn(
               "flex flex-col bg-[#050505] transition-all duration-500 border-l border-white/5",
-              activeTab === 'video' ? "hidden lg:flex lg:w-[380px] xl:w-[450px]" : "flex w-full lg:w-[450px] xl:w-[500px]"
+              activeTab === 'video' ? "hidden lg:flex lg:w-[380px] xl:w-[450px]" : "flex w-full lg:w-[450px] xl:w-[500px]",
+              isPaired && activeTab === 'video' && "lg:hidden"
             )}>
               <div className="flex-1 flex flex-col bg-[#0f0f0f] lg:m-4 lg:rounded-[2rem] overflow-hidden border border-white/10 shadow-2xl">
                 {/* Chat Header */}
@@ -1152,6 +1297,16 @@ export default function App() {
                     </div>
                   </div>
                   <div className="flex items-center gap-3">
+                    {isWaiting && (
+                      <button 
+                        onClick={handleHangUp}
+                        className="p-2 bg-red-500/10 hover:bg-red-500 text-red-500 hover:text-white rounded-xl transition-all active:scale-90 border border-red-500/20 flex items-center gap-2"
+                        title="Parar de Procurar"
+                      >
+                        <X className="w-4 h-4" />
+                        <span className="text-[10px] font-bold uppercase tracking-widest hidden sm:inline">Parar</span>
+                      </button>
+                    )}
                     <button 
                       onClick={handleNext}
                       className="p-2 bg-white/5 hover:bg-orange-500 hover:text-white text-zinc-400 rounded-xl transition-all active:scale-90 border border-white/5 flex items-center gap-2"
@@ -1187,10 +1342,34 @@ export default function App() {
                   )}
 
                   {messages.length === 0 && (
-                    <div className="h-full flex flex-col items-center justify-center opacity-20 text-center px-12">
-                      <MessageSquare className="w-12 h-12 mb-4" />
-                      <p className="text-xs font-mono uppercase tracking-widest">Nenhuma mensagem ainda</p>
-                      <p className="text-[10px] mt-2 italic">As mensagens são privadas e seguras.</p>
+                    <div className="h-full flex flex-col items-center justify-center text-center px-12">
+                      {isWaiting ? (
+                        <div className="flex flex-col items-center gap-6 animate-in fade-in zoom-in duration-500">
+                          <div className="relative">
+                            <div className="w-16 h-16 border-4 border-orange-500/20 border-t-orange-500 rounded-full animate-spin" />
+                            <Search className="absolute inset-0 m-auto w-6 h-6 text-orange-500 animate-pulse" />
+                          </div>
+                          <div className="space-y-2">
+                            <p className="text-sm font-bold uppercase tracking-widest text-white">Procurando...</p>
+                            <p className="text-[10px] font-mono text-zinc-500 uppercase tracking-widest leading-relaxed">
+                              Buscando alguém incrível para você conversar agora mesmo.
+                            </p>
+                          </div>
+                          <button 
+                            onClick={handleHangUp}
+                            className="px-6 py-2.5 bg-white/5 hover:bg-red-500/20 hover:text-red-500 text-zinc-400 rounded-full text-[10px] font-bold uppercase tracking-widest transition-all border border-white/5 flex items-center gap-2"
+                          >
+                            <X className="w-3 h-3" />
+                            Cancelar Busca
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="opacity-20 flex flex-col items-center">
+                          <MessageSquare className="w-12 h-12 mb-4" />
+                          <p className="text-xs font-mono uppercase tracking-widest">Nenhuma mensagem ainda</p>
+                          <p className="text-[10px] mt-2 italic">As mensagens são privadas e seguras.</p>
+                        </div>
+                      )}
                     </div>
                   )}
                   {messages.map((msg, idx) => (
@@ -1369,10 +1548,15 @@ export default function App() {
                         ) : (
                           <button 
                             type="submit"
-                            disabled={!inputText.trim() || !isPaired}
-                            className="w-12 h-12 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 rounded-full flex items-center justify-center transition-all active:scale-90 shadow-lg shadow-orange-500/20"
+                            disabled={!inputText.trim()}
+                            className={cn(
+                              "px-4 h-12 rounded-2xl flex items-center justify-center gap-2 transition-all active:scale-95 shadow-lg",
+                              inputText.trim() ? "bg-blue-600 shadow-blue-600/40 w-auto" : "bg-zinc-800 text-zinc-500 w-12",
+                              !inputText.trim() && "opacity-50 cursor-not-allowed"
+                            )}
                           >
-                            <Send className="w-5 h-5 text-white" />
+                            {inputText.trim() && <span className="text-[10px] font-black uppercase tracking-widest text-white">Enviar</span>}
+                            <Send className={cn("w-5 h-5", inputText.trim() ? "text-white" : "text-zinc-500")} />
                           </button>
                         )}
                       </div>
@@ -1403,108 +1587,40 @@ export default function App() {
           </div>
         )}
 
-        {/* Mural Area (Full Screen) */}
-        {activeTab === 'wall' && (
+        {/* Admin Panel Area */}
+        {activeTab === 'admin' && currentUser?.email === 'andreyluisluis732@gmail.com' && (
           <div className="flex-1 flex flex-col bg-[#050505] p-4 md:p-8 overflow-y-auto">
             <div className="max-w-6xl mx-auto w-full space-y-8">
               <div className="flex items-center justify-between">
-                <div>
-                  <h2 className="text-3xl font-black uppercase tracking-tighter italic">Mural do Maranhão</h2>
-                  <p className="text-zinc-500 text-xs font-mono uppercase tracking-widest">Compartilhe seus momentos com o estado</p>
-                </div>
-                {currentUser && (
-                  <label className="px-6 py-3 bg-orange-500 hover:bg-orange-600 rounded-2xl flex items-center gap-2 font-black text-xs uppercase tracking-widest transition-all cursor-pointer shadow-xl shadow-orange-500/20">
-                    <Plus className="w-4 h-4" />
-                    Novo Post
-                    <input type="file" accept="image/*" className="hidden" onChange={handlePhotoUpload} />
-                  </label>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-                {sharedPhotos.map((photo, idx) => (
-                  <div 
-                    key={photo.id}
-                    className="relative aspect-[3/4] rounded-3xl overflow-hidden border border-white/5 group bg-zinc-900 shadow-xl"
-                    onMouseDown={() => handleLongPressStart(photo.id)}
-                    onMouseUp={handleLongPressEnd}
-                    onMouseLeave={handleLongPressEnd}
-                    onTouchStart={() => handleLongPressStart(photo.id)}
-                    onTouchEnd={handleLongPressEnd}
-                  >
-                    <img 
-                      src={photo.url} 
-                      alt="Shared" 
-                      className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-110"
-                      style={{ filter: PHOTO_EFFECTS.find(e => e.id === (photo as any).effect)?.filter || 'none' }}
-                      referrerPolicy="no-referrer"
-                    />
-                    
-                    {/* Description Overlay (Visible on Hover) */}
-                    {(photo as any).description && (
-                      <div className="absolute inset-x-0 top-0 p-4 bg-gradient-to-b from-black/80 to-transparent opacity-0 group-hover:opacity-100 transition-opacity z-10">
-                        <p className="text-[10px] text-white/90 leading-relaxed line-clamp-3 italic">
-                          "{(photo as any).description}"
-                        </p>
-                      </div>
-                    )}
-
-                    {/* Options Overlay */}
-                    <AnimatePresence>
-                      {activeOptionsMenuPhotoId === photo.id && (
-                        <motion.div 
-                          initial={{ opacity: 0 }}
-                          animate={{ opacity: 1 }}
-                          exit={{ opacity: 0 }}
-                          className="absolute inset-0 z-20 bg-black/80 backdrop-blur-md flex flex-col items-center justify-center gap-4 p-6"
-                        >
-                          <button onClick={() => setViewProfileId(photo.userId)} className="w-full py-3 bg-white/10 hover:bg-white/20 rounded-2xl font-bold text-xs uppercase tracking-widest border border-white/10">Ver Perfil</button>
-                          <button onClick={() => handleDeletePhoto(photo.id)} className="w-full py-3 bg-red-500/20 hover:bg-red-500/40 text-red-500 rounded-2xl font-bold text-xs uppercase tracking-widest border border-red-500/20">Excluir Post</button>
-                          <button onClick={() => setActiveOptionsMenuPhotoId(null)} className="text-[10px] font-bold uppercase tracking-widest text-zinc-500">Cancelar</button>
-                        </motion.div>
-                      )}
-                    </AnimatePresence>
-
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex flex-col justify-end p-6">
-                      <div className="flex items-center gap-3 mb-4">
-                        <button 
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setViewProfileId(photo.userId);
-                          }}
-                          className="w-8 h-8 rounded-xl bg-zinc-800 border border-white/10 overflow-hidden shrink-0 hover:scale-110 transition-transform"
-                        >
-                          {(photo as any).userPhoto ? (
-                            <img src={(photo as any).userPhoto} alt="User" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-                          ) : (
-                            <User className="w-full h-full p-2 text-zinc-600" />
-                          )}
-                        </button>
-                        <div className="flex-1 min-w-0">
-                          <p className="text-[10px] font-black uppercase tracking-widest truncate">{(photo as any).userName}</p>
-                          <p className="text-[8px] text-zinc-500 uppercase tracking-tighter truncate">{photo.location}</p>
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-3">
-                          <button onClick={() => setSelectedPhotoId(photo.id)} className="p-2 bg-white/10 hover:bg-orange-500 rounded-xl transition-all">
-                            <MessageCircle className="w-4 h-4" />
-                          </button>
-                          <button className="p-2 bg-white/10 hover:bg-orange-500 rounded-xl transition-all">
-                            <Heart className="w-4 h-4" />
-                          </button>
-                        </div>
-                        {(photo as any).music && (
-                          <div className="flex items-center gap-2 bg-orange-500/20 px-3 py-1.5 rounded-full border border-orange-500/30">
-                            <Music className="w-3 h-3 text-orange-500" />
-                            <span className="text-[8px] font-bold text-orange-500 uppercase tracking-tighter">{(photo as any).music.title}</span>
-                          </div>
-                        )}
-                      </div>
-                    </div>
+                <div className="flex items-center gap-4">
+                  <div className="w-12 h-12 bg-red-500 rounded-2xl flex items-center justify-center shadow-xl shadow-red-500/20">
+                    <Shield className="w-6 h-6 text-white" />
                   </div>
-                ))}
+                  <div>
+                    <h2 className="text-3xl font-black uppercase tracking-tighter italic">Painel de Controle</h2>
+                    <p className="text-zinc-500 text-xs font-mono uppercase tracking-widest">Acesso restrito: Andrey Luis</p>
+                  </div>
+                </div>
               </div>
+
+              {/* Stats Grid */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="bg-zinc-900/50 border border-white/5 p-6 rounded-3xl">
+                  <div className="flex items-center gap-3 mb-4">
+                    <Users className="w-4 h-4 text-orange-500" />
+                    <span className="text-[10px] font-bold uppercase tracking-widest text-zinc-500">Usuários Online</span>
+                  </div>
+                  <p className="text-4xl font-black italic">{onlineUsers.length}</p>
+                </div>
+                <div className="bg-zinc-900/50 border border-white/5 p-6 rounded-3xl">
+                  <div className="flex items-center gap-3 mb-4">
+                    <BarChart2 className="w-4 h-4 text-green-500" />
+                    <span className="text-[10px] font-bold uppercase tracking-widest text-zinc-500">Status do Sistema</span>
+                  </div>
+                  <p className="text-xl font-bold text-green-500 uppercase tracking-tighter">Operacional</p>
+                </div>
+              </div>
+
             </div>
           </div>
         )}
@@ -1928,7 +2044,7 @@ export default function App() {
                     </div>
                   ) : (
                     <button 
-                      onClick={handleLogin}
+                      onClick={() => setShowLoginModal(true)}
                       className="w-full py-3 bg-orange-500 hover:bg-orange-600 rounded-full font-bold text-sm transition-all"
                     >
                       FAÇA LOGIN PARA COMENTAR
@@ -1961,6 +2077,132 @@ export default function App() {
           <span>Feito para o Maranhão ❤️</span>
         </div>
       </footer>
+
+      {/* Login Modal */}
+      <AnimatePresence>
+        {showLoginModal && (
+          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+            <motion.div 
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setShowLoginModal(false)}
+              className="absolute inset-0 bg-black/80 backdrop-blur-sm"
+            />
+            <motion.div 
+              initial={{ opacity: 0, scale: 0.9, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.9, y: 20 }}
+              className="relative w-full max-w-md bg-zinc-900 border border-white/10 rounded-[2rem] overflow-hidden shadow-2xl"
+            >
+              <div className="p-8">
+                <div className="flex flex-col items-center gap-4 mb-8">
+                  <div className="w-16 h-16 bg-orange-500 rounded-2xl flex items-center justify-center shadow-lg shadow-orange-500/20">
+                    <MapPin className="w-8 h-8 text-white" />
+                  </div>
+                  <div className="text-center">
+                    <h2 className="text-2xl font-black uppercase tracking-tighter italic text-white">Maranhão Chat</h2>
+                    <p className="text-zinc-500 text-[10px] font-mono uppercase tracking-widest mt-1">
+                      {isSignUp ? 'Crie sua conta maranhense' : 'Bem-vindo de volta'}
+                    </p>
+                  </div>
+                </div>
+
+                <form onSubmit={isSignUp ? handleEmailSignUp : handleEmailLogin} className="space-y-4">
+                  {isSignUp && (
+                    <div className="space-y-1.5">
+                      <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-500 ml-1">Nome</label>
+                      <div className="relative">
+                        <User className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-500" />
+                        <input 
+                          type="text"
+                          value={loginName}
+                          onChange={(e) => setLoginName(e.target.value)}
+                          placeholder="Seu nome"
+                          className="w-full bg-white/5 border border-white/10 rounded-xl py-3 pl-12 pr-4 text-sm text-white focus:outline-none focus:border-orange-500 transition-colors"
+                          required
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-500 ml-1">E-mail</label>
+                    <div className="relative">
+                      <Mail className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-500" />
+                      <input 
+                        type="email"
+                        value={loginEmail}
+                        onChange={(e) => setLoginEmail(e.target.value)}
+                        placeholder="seu@email.com"
+                        className="w-full bg-white/5 border border-white/10 rounded-xl py-3 pl-12 pr-4 text-sm text-white focus:outline-none focus:border-orange-500 transition-colors"
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-500 ml-1">Senha</label>
+                    <div className="relative">
+                      <Lock className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-500" />
+                      <input 
+                        type="password"
+                        value={loginPassword}
+                        onChange={(e) => setLoginPassword(e.target.value)}
+                        placeholder="••••••••"
+                        className="w-full bg-white/5 border border-white/10 rounded-xl py-3 pl-12 pr-4 text-sm text-white focus:outline-none focus:border-orange-500 transition-colors"
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  <button 
+                    type="submit"
+                    disabled={authLoading}
+                    className="w-full bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white font-bold uppercase tracking-widest py-4 rounded-xl transition-all shadow-lg shadow-orange-500/20 mt-4"
+                  >
+                    {authLoading ? 'Processando...' : (isSignUp ? 'Criar Conta' : 'Entrar')}
+                  </button>
+                </form>
+
+                <div className="mt-8 flex flex-col gap-4">
+                  <div className="relative">
+                    <div className="absolute inset-0 flex items-center"><div className="w-full border-t border-white/10"></div></div>
+                    <div className="relative flex justify-center text-[10px] uppercase tracking-widest font-bold"><span className="bg-zinc-900 px-2 text-zinc-500">Ou continue com</span></div>
+                  </div>
+
+                  <button 
+                    onClick={handleLogin}
+                    className="w-full bg-white/5 hover:bg-white/10 border border-white/10 text-white font-bold uppercase tracking-widest py-3 rounded-xl transition-all flex items-center justify-center gap-3"
+                  >
+                    <svg className="w-4 h-4" viewBox="0 0 24 24">
+                      <path fill="currentColor" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                      <path fill="currentColor" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                      <path fill="currentColor" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z"/>
+                      <path fill="currentColor" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
+                    </svg>
+                    Google
+                  </button>
+
+                  <button 
+                    onClick={() => setIsSignUp(!isSignUp)}
+                    className="text-[10px] font-bold uppercase tracking-widest text-orange-500 hover:underline text-center mt-2"
+                  >
+                    {isSignUp ? 'Já tem uma conta? Entre aqui' : 'Não tem conta? Crie uma agora'}
+                  </button>
+                </div>
+              </div>
+              
+              <button 
+                onClick={() => setShowLoginModal(false)}
+                className="absolute top-4 right-4 p-2 text-zinc-500 hover:text-white transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
